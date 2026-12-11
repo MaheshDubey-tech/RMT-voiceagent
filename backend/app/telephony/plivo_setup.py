@@ -39,6 +39,7 @@ async def configure_inbound_application(settings: Settings) -> bool:
     account_url = f"https://api.plivo.com/v1/Account/{quote(settings.plivo_auth_id, safe='')}/"
     number_path = f"Number/{quote(phone_digits, safe='')}/"
 
+    stage = "listing applications"
     try:
         async with httpx.AsyncClient(
             base_url=account_url,
@@ -55,12 +56,14 @@ async def configure_inbound_application(settings: Settings) -> bool:
 
             if app:
                 app_id = str(app["app_id"])
+                stage = "updating application"
                 updated = await client.post(
                     f"Application/{quote(app_id, safe='')}/",
                     json={key: value for key, value in payload.items() if key != "app_name"},
                 )
                 updated.raise_for_status()
             else:
+                stage = "creating application"
                 created = await client.post("Application/", json=payload)
                 created.raise_for_status()
                 app_id = str(created.json().get("app_id", ""))
@@ -68,16 +71,24 @@ async def configure_inbound_application(settings: Settings) -> bool:
                     logger.error("Plivo did not return an application ID during setup.")
                     return False
 
+            stage = "checking configured phone number"
             number = await client.get(number_path)
             number.raise_for_status()
             linked_app = str(number.json().get("application", ""))
             if not re.search(rf"/Application/{re.escape(app_id)}/?$", linked_app):
+                stage = "assigning application to phone number"
                 assigned = await client.post(number_path, json={"app_id": app_id})
                 assigned.raise_for_status()
 
         logger.info("Plivo inbound application is configured for the RMT voice agent.")
         return True
     except (httpx.HTTPError, ValueError, KeyError) as exc:
-        # Avoid logging request bodies or account credentials.
-        logger.error("Plivo inbound application setup failed (%s).", type(exc).__name__)
+        # Log stage and status only; never log request bodies or credentials.
+        status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else "n/a"
+        logger.error(
+            "Plivo inbound application setup failed at %s (HTTP %s; %s).",
+            stage,
+            status_code,
+            type(exc).__name__,
+        )
         return False
