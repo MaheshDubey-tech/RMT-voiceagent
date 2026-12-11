@@ -36,7 +36,7 @@ class BaseSTTStream:
     async def start(self) -> None:
         raise NotImplementedError
 
-    async def send_audio(self, pcm16_8k_bytes: bytes) -> None:
+    async def send_audio(self, pcm16_16k_bytes: bytes) -> None:
         raise NotImplementedError
 
     async def commit_turn(self) -> None:
@@ -86,13 +86,12 @@ class SarvamStreamingSTT(BaseSTTStream):
             language_code=lang_param,
             model=self.model,
             mode="codemix",
-            sample_rate="8000",
+            sample_rate="16000",
             high_vad_sensitivity="true",
             vad_signals="true",
             flush_signal="true",
-            # Plivo provides native 8 kHz telephony audio. Keep that rate instead of
-            # upsampling it; Sarvam supports 8 kHz input and this avoids invented samples.
             # The Python SDK's transcribe() message schema only accepts audio/wav.
+            # Send valid WAV bytes as well; raw PCM mislabeled as WAV was degrading STT.
             input_audio_codec="wav",
         )
         self._ws = await self._ws_cm.__aenter__()
@@ -174,14 +173,14 @@ class SarvamStreamingSTT(BaseSTTStream):
             )
         return None
 
-    async def send_audio(self, pcm16_8k_bytes: bytes) -> None:
-        if self._closed or self._ws is None or not pcm16_8k_bytes:
+    async def send_audio(self, pcm16_16k_bytes: bytes) -> None:
+        if self._closed or self._ws is None or not pcm16_16k_bytes:
             return
-        wav_audio = pcm16_to_wav_bytes(pcm16_8k_bytes, sample_rate=8000)
+        wav_audio = pcm16_to_wav_bytes(pcm16_16k_bytes, sample_rate=16000)
         encoded = base64.b64encode(wav_audio).decode("ascii")
         try:
             async with self._send_lock:
-                await self._ws.transcribe(audio=encoded, encoding="audio/wav", sample_rate=8000)
+                await self._ws.transcribe(audio=encoded, encoding="audio/wav", sample_rate=16000)
         except Exception as exc:
             logger.warning("Sarvam STT send_audio failed: %s", exc)
             await self._queue.put(STTEvent(event_type="error", text=str(exc)))
@@ -238,7 +237,7 @@ class MockStreamingSTT(BaseSTTStream):
             )
         )
 
-    async def send_audio(self, pcm16_8k_bytes: bytes) -> None:
+    async def send_audio(self, pcm16_16k_bytes: bytes) -> None:
         self._packet_count += 1
         if self._scripted and self._packet_count % 5 == 0:
             item = self._scripted.pop(0)
