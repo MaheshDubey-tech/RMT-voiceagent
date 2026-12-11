@@ -144,7 +144,7 @@ class CallSession:
         try:
             welcome = self._agent_cfg.get(
                 "welcome_message",
-                "Thank you for calling Rainbow Media Tech. We help businesses grow through marketing, creative production, websites, AI, and automation. How may I help you today?",
+                "Hi, I'm Rainbow Media Tech's AI assistant. How can I help you today?",
             )
             if self._agent_cfg.get("enable_transcript_storage") and self.state and self.state.consent_transcript_storage:
                 welcome = f"{welcome} Please note that this call transcript may be stored to help improve our service."

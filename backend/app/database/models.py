@@ -195,10 +195,7 @@ class AgentSettingsRecord(BaseModel):
     id: Optional[str] = None
     college_id: Optional[str] = None
     agent_name: str = "RMT Assistant"
-    welcome_message: str = (
-        "Thank you for calling Rainbow Media Tech. We help businesses grow through marketing, creative production, websites, AI, and automation. "
-        "I'm the AI assistant at Rainbow Media Tech. How may I help you today?"
-    )
+    welcome_message: str = "Hi, I'm Rainbow Media Tech's AI assistant. How can I help you today?"
     default_language: str = "en-IN"
     supported_languages: List[str] = Field(default_factory=lambda: ["en-IN", "hi-IN", "mr-IN"])
     tts_voice: str = "simran_en_customer"

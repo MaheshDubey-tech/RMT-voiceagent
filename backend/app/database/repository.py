@@ -420,10 +420,7 @@ class InMemoryRepository(DatabaseRepository):
             "id": str(uuid.UUID(int=1)),
             "college_id": DEFAULT_COLLEGE_ID,
             "agent_name": "RMT Assistant",
-            "welcome_message": (
-                "Thank you for calling Rainbow Media Tech. We help businesses grow through digital marketing, branding, video production, website development and AI-powered automation. "
-                "I'm the AI assistant at Rainbow Media Tech. How may I help you today?"
-            ),
+            "welcome_message": "Hi, I'm Rainbow Media Tech's AI assistant. How can I help you today?",
             "default_language": "en-IN",
             "supported_languages": ["en-IN", "hi-IN", "mr-IN"],
             "tts_voice": settings.sarvam_tts_voice,
@@ -1078,10 +1075,7 @@ class SupabaseRepository(DatabaseRepository):
         return {
             "college_id": DEFAULT_COLLEGE_ID,
             "agent_name": "RMT Assistant",
-            "welcome_message": (
-                "Thank you for calling Rainbow Media Tech. We help businesses grow through marketing, creative production, websites, AI, and automation. "
-                "How may I help you today?"
-            ),
+            "welcome_message": "Hi, I'm Rainbow Media Tech's AI assistant. How can I help you today?",
             "default_language": "en-IN",
             "supported_languages": ["en-IN", "hi-IN", "mr-IN"],
             "tts_voice": self.settings.sarvam_tts_voice,
