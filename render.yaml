@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: rainbow-media-tech-voice-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: cd backend && uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
+    healthCheckPath: /health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.1-flash-lite
+      - key: USE_MOCK_PROVIDERS
+        value: "false"
+      - key: ENABLE_CALL_RECORDING
+        value: "false"
+      - key: ENABLE_TRANSCRIPT_STORAGE
+        value: "false"
+      - key: PLIVO_AUTH_ID
+        sync: false
+      - key: PLIVO_AUTH_TOKEN
+        sync: false
+      - key: PLIVO_PHONE_NUMBER
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: PUBLIC_BACKEND_URL
+        sync: false
+      - key: PUBLIC_WEBSOCKET_URL
+        sync: false
+      - key: WEBSOCKET_SIGNING_SECRET
+        generateValue: true
+      - key: ADMIN_API_SECRET
+        generateValue: true
