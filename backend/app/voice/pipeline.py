@@ -14,7 +14,7 @@ from app.config import Settings
 from app.database.repository import DatabaseRepository
 from app.services.sarvam_stt import BaseSTTStream, create_stt_stream
 from app.services.sarvam_tts import BaseTTSService, SarvamPersistentTTSSession
-from app.telephony.audio_codec import chunk_bytes, mulaw_8k_to_pcm16_16k
+from app.telephony.audio_codec import chunk_bytes, mulaw_to_pcm16
 from app.telephony.plivo_client import PlivoTelephonyClient
 from app.telephony.plivo_ws import (
     PlivoMediaPacket,
@@ -450,9 +450,10 @@ class CallSession:
                         elif vad_decision.is_speech:
                             self.last_caller_activity = time.monotonic()
 
-                        pcm_16k = mulaw_8k_to_pcm16_16k(media.payload_bytes)
-                        self._stt_pcm_buffer.extend(pcm_16k)
-                        if len(self._stt_pcm_buffer) >= 2560 or vad_decision.speech_ended:
+                        pcm_8k = mulaw_to_pcm16(media.payload_bytes)
+                        self._stt_pcm_buffer.extend(pcm_8k)
+                        # 1,280 bytes is 80 ms of mono PCM16 at the native 8 kHz call rate.
+                        if len(self._stt_pcm_buffer) >= 1280 or vad_decision.speech_ended:
                             chunk = bytes(self._stt_pcm_buffer)
                             self._stt_pcm_buffer.clear()
                             if chunk:

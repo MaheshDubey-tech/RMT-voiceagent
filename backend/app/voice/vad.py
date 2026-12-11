@@ -29,7 +29,7 @@ class AdaptiveEnergyVAD:
         barge_in_multiplier: float = 2.0,
         onset_frames: int = 3,
         barge_in_onset_frames: int = 3,
-        hangover_frames: int = 18,
+        hangover_frames: int = 14,
     ):
         self.min_speech_rms = min_speech_rms
         self.barge_in_min_rms = barge_in_min_rms
