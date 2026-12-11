@@ -310,8 +310,9 @@ class CallSession:
                 if ev.event_type == "speech_start":
                     self.last_caller_activity = time.monotonic()
                     self.silence_prompts_sent = 0
-                    if self._response_task and not self._response_task.done():
-                        await self.interrupt_playback()
+                    # Sarvam's VAD can mistake speaker echo for caller speech.
+                    # The local energy VAD handles low-latency barge-in from the
+                    # actual inbound audio; final STT still interrupts on a real turn.
                 elif ev.event_type == "speech_end":
                     self.last_caller_activity = time.monotonic()
                     self.silence_prompts_sent = 0

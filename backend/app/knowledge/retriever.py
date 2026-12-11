@@ -211,7 +211,9 @@ class KnowledgeRetriever:
         chunks: List[Dict[str, Any]] = []
         if vector_task is not None:
             try:
-                chunks = await asyncio.wait_for(vector_task, timeout=2.0)
+                # Keep retrieval useful when fast, but don't hold a phone reply
+                # for multiple seconds on a slow embedding/vector request.
+                chunks = await asyncio.wait_for(vector_task, timeout=0.75)
             except Exception:
                 vector_task.cancel()
                 chunks = []
