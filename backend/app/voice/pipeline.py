@@ -65,7 +65,11 @@ class CallSession:
         self.closed: bool = False
 
         self._ws_send_lock = asyncio.Lock()
+        self._interrupt_lock = asyncio.Lock()
         self._response_task: Optional[asyncio.Task] = None
+        self._pending_turn_task: Optional[asyncio.Task] = None
+        self._pending_turn_text = ""
+        self._pending_turn_language: Optional[str] = None
         self._stt_consumer_task: Optional[asyncio.Task] = None
         self._watchdog_task: Optional[asyncio.Task] = None
         self._agent_cfg: Dict = {}
@@ -85,18 +89,78 @@ class CallSession:
 
     async def interrupt_playback(self) -> None:
         """Cancel active LLM/TTS response task and flush Plivo's playback queue immediately."""
-        if self._response_task and not self._response_task.done():
-            self._response_task.cancel()
-            try:
-                await self._response_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                pass
-        self._response_task = None
-        self.is_speaking = False
-        if self.stream_id:
-            await self._send_json(build_clear_audio_event(self.stream_id))
+        async with self._interrupt_lock:
+            task = self._response_task
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            if self._response_task is task:
+                self._response_task = None
+            self.is_speaking = False
+            if self.stream_id:
+                await self._send_json(build_clear_audio_event(self.stream_id))
+
+    @staticmethod
+    def _merge_final_transcripts(first: str, second: str) -> str:
+        """Merge rapid STT revisions without repeating their shared words."""
+        first_words = first.split()
+        second_words = second.split()
+        first_norm = re.sub(r"[^\w]+", " ", first.casefold()).strip()
+        second_norm = re.sub(r"[^\w]+", " ", second.casefold()).strip()
+        if not first_norm:
+            return second
+        if not second_norm:
+            return first
+        if second_norm.startswith(first_norm):
+            return second
+        if first_norm.startswith(second_norm):
+            return first
+
+        first_keys = [re.sub(r"[^\w]+", "", word.casefold()) for word in first_words]
+        second_keys = [re.sub(r"[^\w]+", "", word.casefold()) for word in second_words]
+        overlap = min(len(first_keys), len(second_keys))
+        while overlap and first_keys[-overlap:] != second_keys[:overlap]:
+            overlap -= 1
+        return " ".join(first_words + second_words[overlap:]).strip()
+
+    def _queue_final_transcript(self, text: str, language: Optional[str]) -> None:
+        """Wait briefly for final STT revisions, then start one response for the turn."""
+        text = (text or "").strip()
+        if not text or self.closed:
+            return
+        self._pending_turn_text = (
+            self._merge_final_transcripts(self._pending_turn_text, text)
+            if self._pending_turn_text
+            else text
+        )
+        self._pending_turn_language = language or self._pending_turn_language
+        if self._pending_turn_task and not self._pending_turn_task.done():
+            self._pending_turn_task.cancel()
+        self._pending_turn_task = asyncio.create_task(self._dispatch_final_transcript())
+
+    async def _dispatch_final_transcript(self) -> None:
+        try:
+            # Keep the coalescing window short; it is only for adjacent STT
+            # finals generated at the end of one utterance.
+            await asyncio.sleep(0.15)
+            transcript = self._pending_turn_text
+            language = self._pending_turn_language
+            self._pending_turn_text = ""
+            self._pending_turn_language = None
+            if not transcript or self.closed:
+                return
+            await self.interrupt_playback()
+            if not self.closed:
+                self._response_task = asyncio.create_task(
+                    self._handle_caller_turn(transcript, language)
+                )
+        except asyncio.CancelledError:
+            return
 
     async def _speak_text(self, text: str, language_code: str, speaker: str) -> Optional[int]:
         """Stream synthesized audio frames via persistent TTS socket in 20ms (160-byte) mu-law chunks."""
@@ -295,6 +359,12 @@ class CallSession:
 
         except asyncio.CancelledError:
             producer_task.cancel()
+            try:
+                await producer_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
             logger.info("Response task cancelled due to caller barge-in on call=%s", self.call_uuid)
         except Exception as exc:
             logger.error("Error in caller turn pipeline call=%s: %s", self.call_uuid, exc)
@@ -334,10 +404,7 @@ class CallSession:
                             continue
                         self._last_final_transcript = transcript_key
                         self._last_final_transcript_at = event_time
-                        await self.interrupt_playback()
-                        self._response_task = asyncio.create_task(
-                            self._handle_caller_turn(ev.text, ev.language_code)
-                        )
+                        self._queue_final_transcript(ev.text, ev.language_code)
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -474,6 +541,12 @@ class CallSession:
 
     async def cleanup(self) -> None:
         self.closed = True
+        if self._pending_turn_task and not self._pending_turn_task.done():
+            self._pending_turn_task.cancel()
+            try:
+                await self._pending_turn_task
+            except asyncio.CancelledError:
+                pass
         if self._response_task and not self._response_task.done():
             self._response_task.cancel()
         if self._stt_consumer_task and not self._stt_consumer_task.done():
