@@ -14,6 +14,7 @@ from app.api.health_routes import router as health_router
 from app.api.plivo_routes import router as plivo_router
 from app.config import get_settings
 from app.security.rate_limiter import SlidingWindowRateLimiter
+from app.telephony.plivo_setup import configure_inbound_application
 
 settings = get_settings()
 logging.basicConfig(
@@ -42,6 +43,7 @@ async def _warmup_llm_connection(container) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     container = get_container()
+    await configure_inbound_application(container.settings)
     kb_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "knowledge-base"))
     if not os.path.isdir(kb_dir):
         kb_dir = "/app/knowledge-base"
