@@ -96,6 +96,8 @@ class CallConversationState:
     turn_index: int = 0
     latencies_ms: List[int] = field(default_factory=list)
     consent_transcript_storage: bool = False
+    company_id: Optional[str] = None
+    agent_settings: Dict[str, Any] = field(default_factory=dict)
     transfer_requested: bool = False
     end_call_requested: bool = False
 
@@ -295,11 +297,17 @@ class CollegeEnquiryAgent:
         call_uuid: str,
         initial_language: Optional[str] = None,
         consent_transcript_storage: bool = False,
+        agent_settings: Optional[Dict[str, Any]] = None,
+        company_info: Optional[Dict[str, Any]] = None,
     ) -> CallConversationState:
-        clinic, settings = await asyncio.gather(
-            self.repo.get_active_college(),
-            self.repo.get_agent_settings(),
-        )
+        if company_info is None and agent_settings is None:
+            clinic, settings = await asyncio.gather(
+                self.repo.get_active_college(),
+                self.repo.get_agent_settings(),
+            )
+        else:
+            clinic = company_info if company_info is not None else await self.repo.get_active_college()
+            settings = agent_settings if agent_settings is not None else await self.repo.get_agent_settings()
         lang = initial_language or settings.get("default_language") or "en-IN"
         if lang not in SUPPORTED_LANGUAGES:
             lang = "en-IN"
@@ -307,6 +315,8 @@ class CollegeEnquiryAgent:
             call_uuid=call_uuid,
             company_name=clinic.get("name", "Rainbow Media Tech"),
             agent_name=settings.get("agent_name", "RMT Assistant"),
+            company_id=clinic.get("id"),
+            agent_settings=settings,
             current_language=lang,
             languages_used=[lang],
             consent_transcript_storage=consent_transcript_storage,
@@ -387,6 +397,13 @@ class CollegeEnquiryAgent:
         if not clean_user:
             return
 
+        # Preserve what the caller said immediately. If they interrupt a slow
+        # response, the next turn still has the actual question in context.
+        state.history.append({"role": "user", "content": mask_sensitive_text(clean_user)})
+        state.caller_turns.append(clean_user)
+        state.history = state.history[-16:]
+        state.caller_turns = state.caller_turns[-8:]
+
         detected_lang, confident = detect_caller_language(
             text=clean_user,
             stt_language_code=stt_language_code,
@@ -409,11 +426,7 @@ class CollegeEnquiryAgent:
             )
             latency_ms = int((time.perf_counter() - t_start) * 1000)
             state.turn_index += 1
-            state.history.extend([
-                {"role": "user", "content": mask_sensitive_text(clean_user)},
-                {"role": "assistant", "content": reply},
-            ])
-            state.caller_turns.append(clean_user)
+            state.history.append({"role": "assistant", "content": reply})
             yield {"type": "sentence", "text": reply, "language": state.current_language}
             yield {
                 "type": "complete",
@@ -436,11 +449,7 @@ class CollegeEnquiryAgent:
             reply = self._standard_price_reply(state.current_language, include_ad_spend=asks_ad_spend)
             latency_ms = int((time.perf_counter() - t_start) * 1000)
             state.turn_index += 1
-            state.history.extend([
-                {"role": "user", "content": mask_sensitive_text(clean_user)},
-                {"role": "assistant", "content": reply},
-            ])
-            state.caller_turns.append(clean_user)
+            state.history.append({"role": "assistant", "content": reply})
             yield {"type": "sentence", "text": reply, "language": state.current_language}
             yield {"type": "complete", "output": AgentTurnOutput(
                 reply_text=reply,
@@ -456,11 +465,7 @@ class CollegeEnquiryAgent:
         if curated_reply:
             latency_ms = int((time.perf_counter() - t_start) * 1000)
             state.turn_index += 1
-            state.history.extend([
-                {"role": "user", "content": mask_sensitive_text(clean_user)},
-                {"role": "assistant", "content": curated_reply},
-            ])
-            state.caller_turns.append(clean_user)
+            state.history.append({"role": "assistant", "content": curated_reply})
             yield {"type": "sentence", "text": curated_reply, "language": state.current_language}
             yield {"type": "complete", "output": AgentTurnOutput(
                 reply_text=curated_reply,
@@ -480,15 +485,11 @@ class CollegeEnquiryAgent:
             state.last_normalized_query = normalized_q
 
         # Concurrent DB + RAG lookup for minimal pre-LLM latency
-        agent_cfg, company, retrieval = await asyncio.gather(
-            self.repo.get_agent_settings(),
-            self.repo.get_active_college(),
-            self.retriever.retrieve(query=clean_user, language=state.current_language, top_k=5),
-        )
-        for faq_id in retrieval.matched_faq_ids:
-            await self.repo.increment_faq_ask_count(faq_id)
-
-
+        agent_cfg = state.agent_settings
+        company = {"id": state.company_id, "name": state.company_name}
+        retrieval = await self.retriever.retrieve(query=clean_user, language=state.current_language, top_k=5)
+        if retrieval.matched_faq_ids:
+            asyncio.create_task(self._record_faq_asks(retrieval.matched_faq_ids))
 
         human_transfer_number = agent_cfg.get("human_transfer_number") or ""
         system_prompt = build_voice_agent_system_prompt(
@@ -521,7 +522,7 @@ class CollegeEnquiryAgent:
         try:
             async for chunk in self.llm.generate_stream(
                 system_prompt=system_prompt,
-                history=state.history,
+                history=state.history[:-1],
                 user_message=augmented_prompt,
                 model_override=agent_cfg.get("llm_model"),
             ):
@@ -593,9 +594,7 @@ class CollegeEnquiryAgent:
         latency_ms = int((time.perf_counter() - t_start) * 1000)
         state.turn_index += 1
         state.latencies_ms.append(latency_ms)
-        state.history.append({"role": "user", "content": mask_sensitive_text(clean_user)})
         state.history.append({"role": "assistant", "content": full_reply})
-        state.caller_turns.append(clean_user)
         if len(state.history) > 16:
             state.history = state.history[-16:]
         if len(state.caller_turns) > 8:
@@ -617,6 +616,13 @@ class CollegeEnquiryAgent:
                 injection_flagged=injection_flagged,
             ),
         }
+
+    async def _record_faq_asks(self, faq_ids: List[str]) -> None:
+        """Update analytics outside the caller's response-critical path."""
+        try:
+            await asyncio.gather(*(self.repo.increment_faq_ask_count(faq_id) for faq_id in faq_ids))
+        except Exception as exc:
+            logger.debug("FAQ usage count update failed: %s", exc)
 
     async def process_turn(
         self,

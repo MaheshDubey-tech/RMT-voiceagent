@@ -143,6 +143,9 @@ class GeminiStreamingLLM(BaseLLMService):
             )
             if m != primary_model
         ]
+        # A second model is enough for resilience; a third cold fallback makes
+        # phone callers wait through multiple full timeouts.
+        candidate_models = candidate_models[:2]
 
         contents: List[Any] = []
         for msg in history[-8:]:
@@ -176,15 +179,28 @@ class GeminiStreamingLLM(BaseLLMService):
         for model in candidate_models:
             emitted_any = False
             try:
-                stream = await asyncio.wait_for(
-                    self.client.aio.models.generate_content_stream(
+                async def _open_and_read_first():
+                    stream = await self.client.aio.models.generate_content_stream(
                         model=model,
                         contents=contents,
                         config=config,
-                    ),
-                    timeout=5.0,
-                )
-                async for chunk in stream:
+                    )
+                    iterator = stream.__aiter__()
+                    try:
+                        first = await iterator.__anext__()
+                    except StopAsyncIteration:
+                        first = None
+                    return iterator, first
+
+                iterator, first_chunk = await asyncio.wait_for(_open_and_read_first(), timeout=3.5)
+
+                async def _chunks_with_first():
+                    if first_chunk is not None:
+                        yield first_chunk
+                    async for next_chunk in iterator:
+                        yield next_chunk
+
+                async for chunk in _chunks_with_first():
                     tool_calls: List[LLMToolCall] = []
                     text_piece = ""
                     if getattr(chunk, "candidates", None):

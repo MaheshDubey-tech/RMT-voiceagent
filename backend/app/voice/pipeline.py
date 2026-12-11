@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from datetime import datetime, timezone
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -67,10 +67,14 @@ class CallSession:
         self._ws_send_lock = asyncio.Lock()
         self._interrupt_lock = asyncio.Lock()
         self._response_task: Optional[asyncio.Task] = None
+        self._interrupt_task: Optional[asyncio.Task] = None
         self._pending_turn_task: Optional[asyncio.Task] = None
         self._pending_turn_text = ""
         self._pending_turn_language: Optional[str] = None
+        self._pending_turn_received_at: Optional[float] = None
         self._stt_consumer_task: Optional[asyncio.Task] = None
+        self._stt_sender_task: Optional[asyncio.Task] = None
+        self._stt_audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
         self._watchdog_task: Optional[asyncio.Task] = None
         self._agent_cfg: Dict = {}
         self._call_db_row: Dict = {}
@@ -104,6 +108,47 @@ class CallSession:
             self.is_speaking = False
             if self.stream_id:
                 await self._send_json(build_clear_audio_event(self.stream_id))
+
+    def _schedule_playback_interrupt(self) -> None:
+        if self._interrupt_task is None or self._interrupt_task.done():
+            self._interrupt_task = asyncio.create_task(self.interrupt_playback())
+
+    async def _stt_sender_loop(self) -> None:
+        """Send audio to STT separately so a slow provider cannot stall Plivo reads."""
+        while not self.closed:
+            pcm_chunk = await self._stt_audio_queue.get()
+            try:
+                await self.stt.send_audio(pcm_chunk)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("STT audio send failed for call=%s: %s", self.call_uuid, exc)
+            finally:
+                self._stt_audio_queue.task_done()
+
+    async def _commit_stt_turn(self) -> None:
+        await self._stt_audio_queue.join()
+        await self.stt.commit_turn()
+
+    def _accept_final_transcript(self, text: str, language: Optional[str]) -> None:
+        text = (text or "").strip()
+        transcript_key = re.sub(r"[^\w]+", " ", text.casefold()).strip()
+        event_time = time.monotonic()
+        if (
+            not transcript_key
+            or (transcript_key == self._last_final_transcript and event_time - self._last_final_transcript_at < 2.0)
+        ):
+            logger.debug("Ignored duplicate or empty final STT event for call=%s", self.call_uuid)
+            return
+        self._last_final_transcript = transcript_key
+        self._last_final_transcript_at = event_time
+        logger.info(
+            "Caller transcript finalized call=%s chars=%d language=%s",
+            self.call_uuid,
+            len(text),
+            language or "auto",
+        )
+        self._queue_final_transcript(text, language)
 
     @staticmethod
     def _merge_final_transcripts(first: str, second: str) -> str:
@@ -139,6 +184,8 @@ class CallSession:
             else text
         )
         self._pending_turn_language = language or self._pending_turn_language
+        if self._pending_turn_received_at is None:
+            self._pending_turn_received_at = time.perf_counter()
         if self._pending_turn_task and not self._pending_turn_task.done():
             self._pending_turn_task.cancel()
         self._pending_turn_task = asyncio.create_task(self._dispatch_final_transcript())
@@ -150,19 +197,27 @@ class CallSession:
             await asyncio.sleep(0.15)
             transcript = self._pending_turn_text
             language = self._pending_turn_language
+            received_at = self._pending_turn_received_at
             self._pending_turn_text = ""
             self._pending_turn_language = None
+            self._pending_turn_received_at = None
             if not transcript or self.closed:
                 return
             await self.interrupt_playback()
             if not self.closed:
                 self._response_task = asyncio.create_task(
-                    self._handle_caller_turn(transcript, language)
+                    self._handle_caller_turn(transcript, language, received_at)
                 )
         except asyncio.CancelledError:
             return
 
-    async def _speak_text(self, text: str, language_code: str, speaker: str) -> Optional[int]:
+    async def _speak_text(
+        self,
+        text: str,
+        language_code: str,
+        speaker: str,
+        on_first_audio: Optional[Callable[[], None]] = None,
+    ) -> Optional[int]:
         """Stream synthesized audio frames via persistent TTS socket in 20ms (160-byte) mu-law chunks."""
         if not text or self.closed:
             return None
@@ -197,7 +252,10 @@ class CallSession:
                             sample_rate=8000,
                         )
                     )
-                    await asyncio.sleep(0.015)
+                    if first_chunk_ms is not None and on_first_audio is not None:
+                        on_first_audio()
+                        on_first_audio = None
+                    await asyncio.sleep(0.02)
             return first_chunk_ms
         finally:
             self.is_speaking = False
@@ -229,7 +287,7 @@ class CallSession:
                             sample_rate=8000,
                         )
                     )
-                    await asyncio.sleep(0.015)
+                    await asyncio.sleep(0.02)
             else:
                 collected = bytearray()
                 audio_iter = (
@@ -256,7 +314,7 @@ class CallSession:
                                 sample_rate=8000,
                             )
                         )
-                        await asyncio.sleep(0.015)
+                        await asyncio.sleep(0.02)
                 if collected and not self.tts.is_mock:
                     _GREETING_AUDIO_CACHE[cache_key] = bytes(collected)
         except asyncio.CancelledError:
@@ -265,17 +323,35 @@ class CallSession:
             self.is_speaking = False
             self.last_ai_finished_at = time.monotonic()
 
-    async def _handle_caller_turn(self, transcript: str, stt_lang: Optional[str]) -> None:
+    async def _handle_caller_turn(
+        self,
+        transcript: str,
+        stt_lang: Optional[str],
+        caller_turn_received_at: Optional[float] = None,
+    ) -> None:
         """Overlap LLM sentence generation with TTS audio playback to minimize first-audio latency."""
         if not self.state or self.closed:
             return
 
-        turn_start = time.perf_counter()
+        turn_start = caller_turn_received_at or time.perf_counter()
+        latency_index = len(self.state.latencies_ms)
         speaker = self._agent_cfg.get("tts_voice", self.settings.sarvam_tts_voice)
         sentence_queue: asyncio.Queue[Optional[tuple]] = asyncio.Queue()
         first_audio_sent = False
         measured_response_latency_ms: Optional[int] = None
         final_output = None
+
+        def _mark_first_audio() -> None:
+            nonlocal first_audio_sent, measured_response_latency_ms
+            if first_audio_sent:
+                return
+            first_audio_sent = True
+            measured_response_latency_ms = int((time.perf_counter() - turn_start) * 1000)
+            logger.info(
+                "First caller audio sent call=%s latency_ms=%d",
+                self.call_uuid,
+                measured_response_latency_ms,
+            )
 
         async def _producer() -> None:
             nonlocal final_output
@@ -300,15 +376,12 @@ class CallSession:
                 if entry is None:
                     break
                 sentence, lang = entry
-                tts_ms = await self._speak_text(sentence, lang, speaker)
-                if not first_audio_sent and tts_ms is not None:
-                    first_audio_sent = True
-                    measured_response_latency_ms = int((time.perf_counter() - turn_start) * 1000)
+                await self._speak_text(sentence, lang, speaker, on_first_audio=_mark_first_audio)
 
             await producer_task
 
             if final_output:
-                if measured_response_latency_ms is not None:
+                if measured_response_latency_ms is not None and len(self.state.latencies_ms) > latency_index:
                     self.state.latencies_ms[-1] = measured_response_latency_ms
 
                 if (
@@ -388,23 +461,14 @@ class CallSession:
                     self.silence_prompts_sent = 0
                     # A quiet caller can fall below our local energy detector. Trust the
                     # STT provider's own end-of-speech signal to force a final transcript.
-                    await self.stt.commit_turn()
+                    await self._commit_stt_turn()
+                    if ev.is_final and ev.text:
+                        self._accept_final_transcript(ev.text, ev.language_code)
                 elif ev.event_type in ("partial", "final"):
                     self.last_caller_activity = time.monotonic()
                     self.silence_prompts_sent = 0
                     if ev.is_final and ev.text:
-                        transcript_key = re.sub(r"[^\w]+", " ", ev.text.casefold()).strip()
-                        event_time = time.monotonic()
-                        if (
-                            transcript_key
-                            and transcript_key == self._last_final_transcript
-                            and event_time - self._last_final_transcript_at < 2.0
-                        ):
-                            logger.debug("Ignored duplicate final STT event for call=%s", self.call_uuid)
-                            continue
-                        self._last_final_transcript = transcript_key
-                        self._last_final_transcript_at = event_time
-                        self._queue_final_transcript(ev.text, ev.language_code)
+                        self._accept_final_transcript(ev.text, ev.language_code)
         except asyncio.CancelledError:
             pass
         except Exception as exc:
@@ -460,26 +524,38 @@ class CallSession:
             pass
 
     async def run(self) -> None:
-        self._agent_cfg = await self.repo.get_agent_settings()
-        existing_call = await self.repo.get_call_by_uuid(self.call_uuid)
+        self._agent_cfg, existing_call, company_info = await asyncio.gather(
+            self.repo.get_agent_settings(),
+            self.repo.get_call_by_uuid(self.call_uuid),
+            self.repo.get_active_college(),
+        )
         consent = bool(existing_call.get("consent_transcript_storage", False)) if existing_call else False
         self.state = await self.agent.create_state(
             call_uuid=self.call_uuid,
             consent_transcript_storage=consent,
-        )
-        self._call_db_row = existing_call or await self.repo.upsert_call(
-            {
-                "call_uuid": self.call_uuid,
-                "caller_masked": "unknown",
-                "status": "in_progress",
-            }
+            agent_settings=self._agent_cfg,
+            company_info=company_info,
         )
 
         self._tts_session = self.tts.open_call_session(
             language_code=self._agent_cfg.get("default_language", "en-IN"),
             speaker=self._agent_cfg.get("tts_voice", self.settings.sarvam_tts_voice),
         )
-        await self.stt.start()
+        if existing_call:
+            self._call_db_row = existing_call
+            await self.stt.start()
+        else:
+            self._call_db_row, _ = await asyncio.gather(
+                self.repo.upsert_call(
+                    {
+                        "call_uuid": self.call_uuid,
+                        "caller_masked": "unknown",
+                        "status": "in_progress",
+                    }
+                ),
+                self.stt.start(),
+            )
+        self._stt_sender_task = asyncio.create_task(self._stt_sender_loop())
         self._stt_consumer_task = asyncio.create_task(self._stt_consumer_loop())
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())
 
@@ -514,19 +590,19 @@ class CallSession:
                             self.last_caller_activity = time.monotonic()
                             self.silence_prompts_sent = 0
                             if self._response_task and not self._response_task.done():
-                                await self.interrupt_playback()
+                                self._schedule_playback_interrupt()
                         elif vad_decision.is_speech:
                             self.last_caller_activity = time.monotonic()
 
                         pcm_16k = mulaw_8k_to_pcm16_16k(media.payload_bytes)
                         self._stt_pcm_buffer.extend(pcm_16k)
-                        if len(self._stt_pcm_buffer) >= 2560 or vad_decision.speech_ended:
+                        if len(self._stt_pcm_buffer) >= 6400 or vad_decision.speech_ended:
                             chunk = bytes(self._stt_pcm_buffer)
                             self._stt_pcm_buffer.clear()
                             if chunk:
-                                await self.stt.send_audio(chunk)
+                                await self._stt_audio_queue.put(chunk)
                         if vad_decision.speech_ended and not self.is_speaking:
-                            await self.stt.commit_turn()
+                            await self._commit_stt_turn()
 
                 elif ev == "stop":
                     logger.info("Plivo stop event received for call=%s", self.call_uuid)
@@ -551,8 +627,26 @@ class CallSession:
             self._response_task.cancel()
         if self._stt_consumer_task and not self._stt_consumer_task.done():
             self._stt_consumer_task.cancel()
+        if self._stt_sender_task and not self._stt_sender_task.done():
+            self._stt_sender_task.cancel()
+        if self._interrupt_task and not self._interrupt_task.done():
+            self._interrupt_task.cancel()
         if self._watchdog_task and not self._watchdog_task.done():
             self._watchdog_task.cancel()
+
+        background_tasks = [
+            task
+            for task in (
+                self._response_task,
+                self._stt_consumer_task,
+                self._stt_sender_task,
+                self._watchdog_task,
+                self._interrupt_task,
+            )
+            if task and not task.done()
+        ]
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
 
         await self.stt.close()
         if self._tts_session is not None:

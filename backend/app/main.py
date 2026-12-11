@@ -26,6 +26,10 @@ logger = logging.getLogger(__name__)
 
 async def _warmup_llm_connection(container) -> None:
     """Pre-warm Gemini TLS/HTTP pool in background so the first caller gets ~1s latency."""
+    try:
+        await container.retriever.warm_catalog()
+    except Exception as exc:
+        logger.debug("RMT knowledge warmup skipped: %s", exc)
     if container.llm.is_mock:
         return
     try:

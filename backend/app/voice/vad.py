@@ -23,13 +23,13 @@ class AdaptiveEnergyVAD:
 
     def __init__(
         self,
-        min_speech_rms: float = 150.0,
-        barge_in_min_rms: float = 400.0,
+        min_speech_rms: float = 100.0,
+        barge_in_min_rms: float = 300.0,
         noise_multiplier: float = 1.0,
         barge_in_multiplier: float = 2.0,
         onset_frames: int = 3,
-        barge_in_onset_frames: int = 3,
-        hangover_frames: int = 18,
+        barge_in_onset_frames: int = 2,
+        hangover_frames: int = 12,
     ):
         self.min_speech_rms = min_speech_rms
         self.barge_in_min_rms = barge_in_min_rms

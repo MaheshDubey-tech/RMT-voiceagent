@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -44,6 +45,33 @@ class KnowledgeRetriever:
     def __init__(self, repo: DatabaseRepository, embedder: EmbeddingProvider):
         self.repo = repo
         self.embedder = embedder
+        self._catalog_cache = None
+        self._catalog_cache_until = 0.0
+        self._catalog_lock = asyncio.Lock()
+
+    async def warm_catalog(self) -> None:
+        """Load the small RMT FAQ/profile/document index before the first live call."""
+        await self._load_catalog()
+
+    async def _load_catalog(self):
+        if self._catalog_cache is not None and time.monotonic() < self._catalog_cache_until:
+            return self._catalog_cache
+        async with self._catalog_lock:
+            if self._catalog_cache is not None and time.monotonic() < self._catalog_cache_until:
+                return self._catalog_cache
+            catalog = await asyncio.gather(
+                self.repo.get_active_college(),
+                self.repo.list_faqs(active_only=True),
+                self.repo.list_knowledge_documents(),
+            )
+            self._catalog_cache = catalog
+            # Keep admin edits fresh while reusing Supabase reads across turns.
+            self._catalog_cache_until = time.monotonic() + 20.0
+            return catalog
+
+    def invalidate_catalog(self) -> None:
+        self._catalog_cache = None
+        self._catalog_cache_until = 0.0
 
     async def index_document(
         self,
@@ -114,6 +142,7 @@ class KnowledgeRetriever:
             doc_id,
             {"chunk_count": count, "status": "indexed"},
         )
+        self.invalidate_catalog()
         return updated or doc
 
     async def seed_sample_knowledge_if_empty(self, kb_dir: str) -> None:
@@ -144,9 +173,6 @@ class KnowledgeRetriever:
     async def _vector_search(
         self, query: str, clinic_id: Optional[str], language: Optional[str], top_k: int
     ) -> List[Dict[str, Any]]:
-        docs = await self.repo.list_knowledge_documents()
-        if not any(doc.get("is_active", True) and doc.get("is_approved", True) for doc in docs):
-            return []
         query_vec = await self.embedder.embed_text(query)
         return await self.repo.search_knowledge_chunks(
             query_embedding=query_vec,
@@ -163,11 +189,7 @@ class KnowledgeRetriever:
         top_k: int = 5,
     ) -> RetrievalResult:
         """Retrieve RMT company information only; never include clinical or patient records."""
-        company, faqs, docs_list = await asyncio.gather(
-            self.repo.get_active_college(),
-            self.repo.list_faqs(active_only=True),
-            self.repo.list_knowledge_documents(),
-        )
+        company, faqs, docs_list = await self._load_catalog()
         company_id = company.get("id")
         sources: List[Dict[str, Any]] = []
         matched_faq_ids: List[str] = []
@@ -205,15 +227,22 @@ class KnowledgeRetriever:
                 ),
             })
 
+        has_strong_faq_match = any(
+            source.get("type") == "company_faq" and source.get("similarity", 0.0) >= 0.6
+            for source in sources
+        )
+        has_active_documents = any(
+            doc.get("is_active", True) and doc.get("is_approved", True) for doc in docs_list
+        )
         vector_task = None
-        if any(doc.get("is_active", True) and doc.get("is_approved", True) for doc in docs_list):
+        if has_active_documents and not has_strong_faq_match:
             vector_task = asyncio.create_task(self._vector_search(query, company_id, language, top_k))
         chunks: List[Dict[str, Any]] = []
         if vector_task is not None:
             try:
                 # Keep retrieval useful when fast, but don't hold a phone reply
                 # for multiple seconds on a slow embedding/vector request.
-                chunks = await asyncio.wait_for(vector_task, timeout=0.75)
+                chunks = await asyncio.wait_for(vector_task, timeout=0.45)
             except Exception:
                 vector_task.cancel()
                 chunks = []
